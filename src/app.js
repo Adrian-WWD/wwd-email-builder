@@ -174,6 +174,40 @@
     slotKey = null; build();
   });
 
+  /* ---------- donor / non-donor ----------
+     The preview shows each segment on its own, but the HTML that gets copied keeps both
+     in one EveryAction conditional, so it can be pasted as-is:
+     {{if greater_than(HighestPreviousContributionAmount,0)}}DONOR{{else}}NON-DONOR{{end}}
+     A campaign file can override the condition with "donorCondition". */
+  const DONOR_IF = '{{if greater_than(HighestPreviousContributionAmount,0)}}';
+  function combinedHTML(blocks, segs, base) {
+    const ifSeg = segs.find(s => !/^NON/i.test(s)) || segs[0];
+    const elseSeg = segs.find(s => s !== ifSeg) || null;
+    const cond = (base.g.donorCondition || DONOR_IF).trim();
+    const st = R.newStats();
+    const render = (list, seg) => list.length ? R.body(list, Object.assign({}, base, { seg, st })) : '';
+    const out = []; let run = [], group = [];
+    const flushRun = () => { if (run.length) { const h = render(run, null); if (h) out.push(h); run = []; } };
+    const flushGroup = () => {
+      if (!group.length) return;
+      const a = render(group, ifSeg), b = elseSeg ? render(group, elseSeg) : '';
+      group = [];
+      const one = h => { const m = /^<p>([\s\S]*)<\/p>$/.exec(h); return m && !/<\/p>/i.test(m[1]) ? m[1] : null; };
+      const ia = one(a), ib = one(b);
+      if (ia !== null && ib !== null) out.push(`<p>${cond}${ia}{{else}}${ib}{{end}}</p>`);
+      else if (a && b) out.push(`${cond}\n${a}\n{{else}}\n${b}\n{{end}}`);
+      else if (a) out.push(`${cond}\n${a}\n{{end}}`);
+      else if (b) out.push(`${cond}{{else}}\n${b}\n{{end}}`);
+    };
+    for (const b of blocks) {
+      if (b.seg) { flushRun(); group.push(b); }
+      else if (b.type === 'p' && !(b.nodes || []).some(n => (n.textContent || '').trim())) continue;   // blank line between segment paragraphs
+      else { flushGroup(); run.push(b); }
+    }
+    flushGroup(); flushRun();
+    return out.join('\n\n');
+  }
+
   /* ---------- build ---------- */
   function build() {
     const g = G();
@@ -190,6 +224,10 @@
       for (const seg of segList) {
         const V = { g, T, page: pageUrl(), ref, seg, ask: askVal(), imgData, repl: activeRepl(), st: R.newStats() };
         outputs.push({ ab, seg, ref, html: R.body(blocks, V), st: V.st });
+      }
+      if (segs.length) {
+        const combined = combinedHTML(blocks, segs, { g, T, page: pageUrl(), ref, ask: askVal(), imgData, repl: activeRepl() });
+        outputs.filter(o => o.ab === ab).forEach(o => { o.copyHtml = combined; });
       }
     }
     abIdx = Math.min(abIdx, abList.length - 1); segIdx = Math.min(segIdx, segList.length - 1);
@@ -213,7 +251,10 @@
   $('#abTabs').addEventListener('click', e => { const b = e.target.closest('[data-ab]'); if (!b) return; abIdx = +b.dataset.ab; [...$('#abTabs').children].forEach((x, i) => x.setAttribute('aria-pressed', i === abIdx)); show(); });
   $('#segTabs').addEventListener('click', e => { const b = e.target.closest('[data-seg]'); if (!b) return; segIdx = +b.dataset.seg; [...$('#segTabs').children].forEach((x, i) => x.setAttribute('aria-pressed', i === segIdx)); show(); });
 
-  const finalHTML = (o, forPreview) => o.html.replace(/%%IMG_([^%]+)%%/g, (m, k) => { const d = imgData[k] || {}; return d.url ? esc(d.url) : (forPreview ? (d.preview || '') : ''); });
+  // Drop the empty link a stripped "DONOR:" / "NONDONOR:" label leaves behind, and the space after it.
+  const tidyLabels = h => h.replace(/<a href="[^"]*">(?:<(?:strong|em)>)*(?:<\/(?:strong|em)>)*<\/a>/g, '').replace(/<(strong|em)><\/\1>/g, '')
+    .replace(/(<p>|\{\{if [^}]*\}\}|\{\{else\}\})[ \u00a0]+/g, '$1');
+  const finalHTML = (o, forPreview) => tidyLabels((!forPreview && o.copyHtml) || o.html).replace(/%%IMG_([^%]+)%%/g, (m, k) => { const d = imgData[k] || {}; return d.url ? esc(d.url) : (forPreview ? (d.preview || '') : ''); });
   const previewDoc = frag => `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px 16px;background:#fff;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#222}.wrap{max-width:600px;margin:0 auto}p{margin:0 0 16px}a{color:#1155cc}img[src=""]{min-height:120px;background:#eee;outline:1px dashed #bbb}</style></head><body><div class="wrap">${frag}</div></body></html>`;
   function show() {
     const o = cur(); if (!o) return;
@@ -221,7 +262,7 @@
     $('#code').value = finalHTML(o, false);
     $('#preview').srcdoc = previewDoc(finalHTML(o, true));
     $('#verinfo').innerHTML = (o.ab.subject ? `<span><b>Subject ${o.ab.letter.toUpperCase()}:</b> ${esc(o.ab.subject)} <button class="linkbtn" id="copySubj">Copy</button></span>` : '') +
-      `<span><b>Refcode:</b> <code>${esc(o.ref)}</code></span>` + (o.seg ? `<span><b>Segment:</b> ${esc(prettySeg(o.seg))}</span>` : '');
+      `<span><b>Refcode:</b> <code>${esc(o.ref)}</code></span>` + (o.seg ? `<span><b>Previewing:</b> ${esc(prettySeg(o.seg))} · Copy HTML includes both segments in one {{if}} block</span>` : '');
     const cs = $('#copySubj'); if (cs) cs.onclick = () => copyText(o.ab.subject, 'Subject line copied');
     const unknown = new Set(), imgMissing = new Set(); let noPage = false;
     for (const x of outputs) { x.st.unknown.forEach(u => unknown.add(u)); x.st.imgMissing.forEach(k => imgMissing.add(k)); noPage ||= x.st.noPage; }
@@ -274,12 +315,12 @@
   }
   $('#copy').onclick = () => {
     const o = cur(); if (!o) return;
-    const tag = [abCount() > 1 ? o.ab.letter.toUpperCase() : '', o.seg ? prettySeg(o.seg) : ''].filter(Boolean).join(' · ');
-    copyText(finalHTML(o, false), (tag ? tag + ' ' : '') + 'HTML copied');
+    const tag = abCount() > 1 ? o.ab.letter.toUpperCase() + ' ' : '';
+    copyText(finalHTML(o, false), tag + 'HTML copied' + (o.copyHtml ? ' with donor and non-donor copy' : ''));
   };
   $('#dl').onclick = () => {
     const o = cur(); if (!o) return;
-    const name = [fmtDate($('#mDate').value).replace(/\./g, '-'), slug($('#mDesc').value || G().name), o.ab.letter, o.seg ? o.seg.toLowerCase() : ''].filter(Boolean).join('-') + '.html';
+    const name = [fmtDate($('#mDate').value).replace(/\./g, '-'), slug($('#mDesc').value || G().name), o.ab.letter].filter(Boolean).join('-') + '.html';
     saveFile(name, finalHTML(o, false), 'text/html');
   };
 
