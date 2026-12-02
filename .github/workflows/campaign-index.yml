@@ -1,0 +1,75 @@
+# Keeps campaigns/index.json in sync with the campaign files.
+# Runs whenever a file in campaigns/ is added, changed, renamed or deleted on main.
+name: Update campaign list
+
+on:
+  push:
+    branches: [main]
+    paths: ['campaigns/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: campaign-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rebuild campaigns/index.json
+        id: build
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          folder = pathlib.Path('campaigns')
+          good, bad = [], []
+          for f in sorted(folder.glob('*.json'), key=lambda p: p.name.lower()):
+              if f.name == 'index.json' or f.name.startswith('_'):
+                  continue  # the list itself and _template.json
+              try:
+                  data = json.loads(f.read_text(encoding='utf-8'))
+                  if not isinstance(data, dict) or not data.get('name'):
+                      raise ValueError('needs a "name"')
+                  good.append(f.name)
+              except Exception as e:
+                  bad.append(f'{f.name}: {e}')
+          (folder / 'index.json').write_text(json.dumps(good, indent=2) + '\n', encoding='utf-8')
+          print('Campaigns listed:', ', '.join(good) or '(none)')
+          if bad:
+              print('::error::Left out of the builder until fixed -> ' + ' | '.join(bad))
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  out.write('bad=1\n')
+          PY
+
+      - name: Commit if the list changed
+        id: commit
+        run: |
+          if git diff --quiet campaigns/index.json; then
+            echo "campaigns/index.json already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add campaigns/index.json
+          git commit -m "Update campaign list"
+          git push
+          echo "changed=1" >> "$GITHUB_OUTPUT"
+
+      - name: Redeploy GitHub Pages
+        if: steps.commit.outputs.changed == '1'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/pages/builds" || echo "Pages will pick it up on its next deploy"
+
+      - name: Flag broken campaign files
+        if: steps.build.outputs.bad == '1'
+        run: |
+          echo "One or more campaign files aren't valid JSON or have no name. See the error above."
+          exit 1
